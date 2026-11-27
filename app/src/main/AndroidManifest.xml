@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application
+        android:label="PikPak Preview Unlock"
+        android:allowBackup="false">
+
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="解除 PikPak 链接预览两分钟试看限制" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="93" />
+        <!-- LSPosed 作用域：包名以 jadx 反编译确认为准 -->
+        <meta-data
+            android:name="xposedscope"
+            android:resource="@array/xposed_scope" />
+    </application>
+
+</manifest>

@@ -1,0 +1,15 @@
+# 绝不提交第三方应用文件
+*.apk
+*.xapk
+*.dex
+
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/captures/
+.externalNativeBuild
+.cxx/
+app/build/

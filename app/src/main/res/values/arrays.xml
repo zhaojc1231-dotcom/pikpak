@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- LSPosed 作用域包名，用实际反编译确认的包名替换 -->
+    <string-array name="xposed_scope">
+                <item>com.pikcloud.pikpak</item>
+    </string-array>
+</resources>
