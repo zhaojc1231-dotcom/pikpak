@@ -90,6 +90,72 @@ class MainHook : IXposedHookLoadPackage {
             val v = param.result as? Double ?: return@hookMethod
             if (v > 0) param.result = UNLOCK_RANGE
         }
+
+        // ===== 诊断日志（排查新链接"播放失败(10)"，纯观察不改行为，定位后可删） =====
+
+        // 诊断1：请求入口——打印分支选择依据（globalFileToken / shareId / 兜底）
+        try {
+            val cls = XposedHelpers.findClass(
+                "com.pikcloud.downloadlib.export.player.vod.selectvideo.SelectVideoAdapter",
+                lpparam.classLoader)
+            XposedBridge.hookAllMethods(cls, "getFileInfoForPlayer", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (param.args.size == 6 && param.args[0] is String) {
+                        val xFile = param.args[2]
+                        val xShare = param.args[3]
+                        val gft = xFile?.let {
+                            try { XposedHelpers.callMethod(it, "getGlobalFileToken") as? String }
+                            catch (t: Throwable) { "err" }
+                        }
+                        val shareId = xShare?.let {
+                            try { XposedHelpers.callMethod(it, "getShareId") as? String }
+                            catch (t: Throwable) { "err" }
+                        }
+                        log("DIAG entry: usage=${param.args[0]} fid=${param.args[1]} " +
+                            "xFile=${xFile != null} gft=$gft shareId=$shareId")
+                    } else {
+                        log("DIAG entry: overload args=${param.args.size}")
+                    }
+                }
+            })
+            log("DIAG getFileInfoForPlayer hooked")
+        } catch (t: Throwable) {
+            log("DIAG getFileInfoForPlayer 未命中 -> $t")
+        }
+
+        // 诊断2：f0 分享接口原始响应（不触发即说明没走 f0 分支）
+        try {
+            val cls = XposedHelpers.findClass(
+                "com.pikcloud.xpan.export.xpan.XPanNetwork\$53", lpparam.classLoader)
+            XposedBridge.hookAllMethods(cls, "onCall", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (param.args.size >= 5) {
+                        log("DIAG f0-resp: code=${param.args[0]} a=${param.args[1]} " +
+                            "b=${param.args[2]} c=${param.args[3]} json=${param.args[4]}")
+                    }
+                }
+            })
+            log("DIAG XPanNetwork\$53 hooked")
+        } catch (t: Throwable) {
+            log("DIAG XPanNetwork\$53 未命中 -> $t")
+        }
+
+        // 诊断3：回调终点——最终 ret 与 msgContent（服务端错误原文）
+        try {
+            val cls = XposedHelpers.findClass(
+                "com.pikcloud.vodplayer.vodmix.holder.VideoFragment\$25\$1", lpparam.classLoader)
+            XposedBridge.hookAllMethods(cls, "onXPanOpDone", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (param.args.size >= 5) {
+                        log("DIAG done: op=${param.args[0]} ret=${param.args[2]} " +
+                            "msg=${param.args[3]} key=${param.args[4]}")
+                    }
+                }
+            })
+            log("DIAG VideoFragment\$25\$1 hooked")
+        } catch (t: Throwable) {
+            log("DIAG VideoFragment\$25\$1 未命中 -> $t")
+        }
     }
 
     private fun hookMethod(
