@@ -172,6 +172,57 @@ class MainHook : IXposedHookLoadPackage {
         } catch (t: Throwable) {
             log("DIAG setErrorText 未命中 -> $t")
         }
+
+        // 诊断5：播放器错误现场——内核错误码、原始错误 ID、换链状态、实际拉流 URL
+        try {
+            val cls = XposedHelpers.findClass(
+                "com.pikcloud.downloadlib.export.download.player.controller.VodPlayerController\$18",
+                lpparam.classLoader)
+            XposedBridge.hookAllMethods(cls, "onError", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    log("DIAG player-error: code=${param.args[1]} msg=${param.args[2]}")
+                    try {
+                        val ctrl = XposedHelpers.getObjectField(param.thisObject, "this$0")
+                        val xpan = XposedHelpers.callMethod(ctrl, "getXPanVodController")
+                        if (xpan != null) {
+                            val eid = XposedHelpers.callMethod(xpan, "getOriginErrorId")
+                            val retry = XposedHelpers.getObjectField(xpan, "errorVideoRetryCount")
+                            val changed = XposedHelpers.getObjectField(xpan, "mHasChangeOrigin")
+                            log("DIAG player-error ctx: originErrorId=$eid " +
+                                "retry=$retry changed=$changed")
+                        }
+                        val ds = XposedHelpers.getObjectField(ctrl, "mDataSource")
+                        if (ds != null) {
+                            val url = XposedHelpers.callMethod(ds, "getPlayUrl")
+                            log("DIAG player-error url: $url")
+                        }
+                    } catch (t: Throwable) {
+                        log("DIAG player-error ctx err: $t")
+                    }
+                }
+            })
+            log("DIAG VodPlayerController\$18.onError hooked")
+        } catch (t: Throwable) {
+            log("DIAG onError 未命中 -> $t")
+        }
+
+        // 诊断6：换链触发——URL 失效重试的现场
+        try {
+            val cls = XposedHelpers.findClass(
+                "com.pikcloud.downloadlib.export.download.player.controller.XPanVodController",
+                lpparam.classLoader)
+            XposedBridge.hookAllMethods(cls, "checkStartChangeContentLink", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val changed = XposedHelpers.getObjectField(param.thisObject, "mHasChangeOrigin")
+                    val retry = XposedHelpers.getObjectField(param.thisObject, "errorVideoRetryCount")
+                    log("DIAG change-link: userOpen=${param.args[0]} " +
+                        "changed=$changed retry=$retry")
+                }
+            })
+            log("DIAG checkStartChangeContentLink hooked")
+        } catch (t: Throwable) {
+            log("DIAG change-link 未命中 -> $t")
+        }
     }
 
     private fun hookMethod(
