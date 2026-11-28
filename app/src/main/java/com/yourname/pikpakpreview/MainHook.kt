@@ -156,6 +156,22 @@ class MainHook : IXposedHookLoadPackage {
         } catch (t: Throwable) {
             log("DIAG VideoFragment\$25\$1 未命中 -> $t")
         }
+
+        // 诊断4：失败探针——错误弹窗显示的最终环节，屏幕报错必触发，打印错误原文
+        try {
+            val cls = XposedHelpers.findClass(
+                "com.pikcloud.downloadlib.export.download.player.views.VodPlayerView",
+                lpparam.classLoader)
+            XposedBridge.hookAllMethods(cls, "setErrorText", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    log("DIAG err-probe: title=${param.args[0]} msg=${param.args[1]} " +
+                        "flag=${param.args[2]}")
+                }
+            })
+            log("DIAG VodPlayerView.setErrorText hooked")
+        } catch (t: Throwable) {
+            log("DIAG setErrorText 未命中 -> $t")
+        }
     }
 
     private fun hookMethod(
