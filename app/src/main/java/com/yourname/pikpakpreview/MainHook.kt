@@ -121,11 +121,11 @@ class MainHook : IXposedHookLoadPackage {
             log("needChangePlayUrl 未命中 -> $t")
         }
 
-        // ===== 方案 C：片尾报错吞掉（播完的误报）+ 换链循环兜底 =====
+                // ===== 方案 C：片尾报错吞掉（播完的误报）+ 换链循环兜底 =====
         // 实测：报错时间≈视频时长——播到片尾内核报 errorId=10；换链重开仍从
         // 片尾继续 → 立即又错 → 死循环（卡加载零网速）。在错误处理入口拦截：
-        // 片尾（pos≥95%duration）或累计换链≥3 次 → 吞掉（不弹错不换链）；
-        // 非片尾 → 放行走 needChangePlayUrl 换链续数据。
+        // 片尾（pos≥95%duration）或累计换链≥3 次 → 吞掉并触发 onPlayerCompletion
+        // （否则内核已停、UI 无任何状态通知 → 卡 loading）；非片尾 → 放行走换链。
         try {
             val cls = XposedHelpers.findClass(
                 "com.pikcloud.downloadlib.export.download.player.controller.XPanVodController\$2",
@@ -133,10 +133,24 @@ class MainHook : IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(cls, "onVideoControlOriginError", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val errorId = param.args[0] as? Int ?: return
+                    // 吞掉错误并触发正常完成流程（UI 收到 completion → 显示播放完成态）
+                    fun swallow(reason: String) {
+                        log("DIAG origin-error swallow: $reason")
+                        param.result = null
+                        try {
+                            val xpan = XposedHelpers.getObjectField(param.thisObject, "this$0")
+                            val vod = XposedHelpers.callMethod(xpan, "getVodPlayerController")
+                            if (vod != null) {
+                                XposedHelpers.callMethod(vod, "onPlayerCompletion", "", false)
+                                log("DIAG origin-error swallow: completion triggered")
+                            }
+                        } catch (t: Throwable) {
+                            log("DIAG origin-error swallow completion err: $t")
+                        }
+                    }
                     val count = changeLinkCount
                     if (count >= 3) {
-                        log("DIAG origin-error swallow: id=$errorId count=$count>=3")
-                        param.result = null
+                        swallow("count=$count>=3")
                         return
                     }
                     try {
@@ -147,8 +161,7 @@ class MainHook : IXposedHookLoadPackage {
                             val dur = (XposedHelpers.callMethod(player, "getDuration") as? Int) ?: -1
                             log("DIAG origin-error: id=$errorId pos=$pos dur=$dur")
                             if (dur > 0 && pos >= dur * 95 / 100) {
-                                log("DIAG origin-error swallow: 片尾 pos=$pos/dur=$dur")
-                                param.result = null
+                                swallow("片尾 pos=$pos/dur=$dur")
                             }
                         }
                     } catch (t: Throwable) {
