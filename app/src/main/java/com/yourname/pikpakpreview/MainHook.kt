@@ -52,8 +52,15 @@ class MainHook : IXposedHookLoadPackage {
          */
                 const val UNLOCK_RANGE = 0.999999
 
-        /** 会话内累计换链次数——片尾吞错兜底：换链超阈值后吞掉错误终止循环 */
+                /** 会话内累计换链次数——片尾吞错兜底：换链超阈值后吞掉错误终止循环 */
         @Volatile private var changeLinkCount = 0
+
+        /**
+         * 吞错触发完成的标志——playNextOnComplete hook 消费它拦自动连播。
+         * 正常播完（未经过 swallow）标志为 false，连播不受影响；
+         * 新播放请求（诊断1 entry）时复位，防止残留误拦。
+         */
+        @Volatile private var swallowCompletion = false
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -143,7 +150,8 @@ class MainHook : IXposedHookLoadPackage {
                             if (player != null) {
                                 // forceComplete(true)：setState(7) + 触发 onCompletion("0x1")
                                 // → $19.onCompletion → onPlayerCompletion → UI 完成态
-                                // （getVodPlayerController 依赖 Manager，错误时机返回 null，不用）
+                                                                // （getVodPlayerController 依赖 Manager，错误时机返回 null，不用）
+                                swallowCompletion = true  // 标记：本次完成由吞错触发，拦后续连播
                                 XposedHelpers.callMethod(player, "forceComplete", true)
                                 log("DIAG origin-error swallow: forceComplete triggered")
                             } else {
@@ -174,9 +182,32 @@ class MainHook : IXposedHookLoadPackage {
                     }
                 }
             })
-            log("onVideoControlOriginError hooked")
+                        log("onVideoControlOriginError hooked")
         } catch (t: Throwable) {
             log("onVideoControlOriginError 未命中 -> $t")
+        }
+
+        // ===== 拦自动连播：吞错完成不跳下一个视频 =====
+        // 实测：拖到预览数据边界（两视频均≈66-68%）→ 吞错 → forceComplete →
+        // onPlayerCompletion → list_loop 模式 → playNextOnComplete() → 跳下一个。
+        // 吞错场景设 swallowCompletion 标志，此 hook 消费标志返回 null 阻止连播；
+        // 正常播完标志为 false 不拦。调用处不使用返回值，返回 null 安全。
+        try {
+            XposedHelpers.findAndHookMethod(
+                "com.pikcloud.downloadlib.export.download.player.controller.VodPlayerController",
+                lpparam.classLoader, "playNextOnComplete",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (swallowCompletion) {
+                            swallowCompletion = false
+                            param.result = null
+                            log("DIAG block-next: 吞错完成拦截自动连播")
+                        }
+                    }
+                })
+            log("playNextOnComplete hooked")
+        } catch (t: Throwable) {
+            log("playNextOnComplete 未命中 -> $t")
         }
 
         // ===== 诊断日志（排查新链接"播放失败(10)"，纯观察不改行为，定位后可删） =====
@@ -187,7 +218,8 @@ class MainHook : IXposedHookLoadPackage {
                 "com.pikcloud.downloadlib.export.player.vod.selectvideo.SelectVideoAdapter",
                 lpparam.classLoader)
             XposedBridge.hookAllMethods(cls, "getFileInfoForPlayer", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
+                                override fun beforeHookedMethod(param: MethodHookParam) {
+                    swallowCompletion = false  // 新播放开始，复位吞错完成标志防残留误拦
                     if (param.args.size == 6 && param.args[0] is String) {
                         val xFile = param.args[2]
                         val xShare = param.args[3]
