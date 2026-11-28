@@ -39,8 +39,16 @@ class MainHook : IXposedHookLoadPackage {
     private companion object {
         /** 试看秒数解锁值：86400 秒（1 天），仅在原值 > 0 时替换 */
         const val UNLOCK_SECONDS = 86400L
-        /** 试看比例解锁值：1.0 = 100% 可播，仅在原值 > 0 时替换 */
-        const val UNLOCK_RANGE = 1.0
+
+        /**
+         * 试看比例解锁值，仅在原值 > 0 时替换。
+         * 必须严格小于 1.0：VodPlayerController.getAllowPlayRangeMil() 要求
+         * allowPlayRange < 1.0 才计算 range×总时长，否则返回 0——
+         * 返回 0 会让 processSeekProgressChange 拦截一切进度变化
+         * （position > 0 即 return），导致开播检查接口失败（播放失败 10）。
+         * 0.999999 × 总时长 ≈ 总时长：竖线推至末尾且边界条件成立。
+         */
+        const val UNLOCK_RANGE = 0.999999
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
