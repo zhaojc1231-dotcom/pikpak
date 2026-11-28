@@ -30,10 +30,11 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
  *   因此所有 hook 仅在原值 > 0（确实存在试看限制）时才放大取值，
  *   原值 <= 0（无限制哨兵）一律原样保留。
  *
-  * 第二阶段（换链续播）：实测服务端预览数据流约 120 秒耗尽后内核报错码 10。
- * onError 读 PlayerConfig.u()（唯一调用方）判断错误码是否可换链——
- * hook 把 "10" 塞进列表 → 报错自动转官方换链（重新请求播放信息续一段数据），
- * 并重置 errorVideoRetryCount 避免累计 10 次后放弃换链，实现循环续播。
+   * 第二阶段（片尾吞错+换链兜底）：实测报错时间≈视频时长——播到片尾时内核报
+ * errorId=10（数据播完的误报）；换链重开仍从片尾继续 → 立即又错 → 死循环。
+ * 处理：$2.onVideoControlOriginError 入口处——片尾（pos≥95%duration）或
+ * 累计换链≥3 次 → 吞掉错误（不弹错不换链）；非片尾的中途耗尽 → 放行走
+ * needChangePlayUrl 恒真换链续数据（配合换链前重置 errorVideoRetryCount）。
  */
 class MainHook : IXposedHookLoadPackage {
 
@@ -49,7 +50,10 @@ class MainHook : IXposedHookLoadPackage {
          * （position > 0 即 return），导致开播检查接口失败（播放失败 10）。
          * 0.999999 × 总时长 ≈ 总时长：竖线推至末尾且边界条件成立。
          */
-        const val UNLOCK_RANGE = 0.999999
+                const val UNLOCK_RANGE = 0.999999
+
+        /** 会话内累计换链次数——片尾吞错兜底：换链超阈值后吞掉错误终止循环 */
+        @Volatile private var changeLinkCount = 0
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -112,9 +116,49 @@ class MainHook : IXposedHookLoadPackage {
                         }
                     }
                 })
-            log("needChangePlayUrl hooked")
+                        log("needChangePlayUrl hooked")
         } catch (t: Throwable) {
             log("needChangePlayUrl 未命中 -> $t")
+        }
+
+        // ===== 方案 C：片尾报错吞掉（播完的误报）+ 换链循环兜底 =====
+        // 实测：报错时间≈视频时长——播到片尾内核报 errorId=10；换链重开仍从
+        // 片尾继续 → 立即又错 → 死循环（卡加载零网速）。在错误处理入口拦截：
+        // 片尾（pos≥95%duration）或累计换链≥3 次 → 吞掉（不弹错不换链）；
+        // 非片尾 → 放行走 needChangePlayUrl 换链续数据。
+        try {
+            val cls = XposedHelpers.findClass(
+                "com.pikcloud.downloadlib.export.download.player.controller.XPanVodController\$2",
+                lpparam.classLoader)
+            XposedBridge.hookAllMethods(cls, "onVideoControlOriginError", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val errorId = param.args[0] as? Int ?: return
+                    val count = changeLinkCount
+                    if (count >= 3) {
+                        log("DIAG origin-error swallow: id=$errorId count=$count>=3")
+                        param.result = null
+                        return
+                    }
+                    try {
+                        val xpan = XposedHelpers.getObjectField(param.thisObject, "this$0")
+                        val player = XposedHelpers.callMethod(xpan, "getMediaPlayer")
+                        if (player != null) {
+                            val pos = (XposedHelpers.callMethod(player, "getCurrentPosition") as? Int) ?: -1
+                            val dur = (XposedHelpers.callMethod(player, "getDuration") as? Int) ?: -1
+                            log("DIAG origin-error: id=$errorId pos=$pos dur=$dur")
+                            if (dur > 0 && pos >= dur * 95 / 100) {
+                                log("DIAG origin-error swallow: 片尾 pos=$pos/dur=$dur")
+                                param.result = null
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        log("DIAG origin-error ctx err: $t")
+                    }
+                }
+            })
+            log("onVideoControlOriginError hooked")
+        } catch (t: Throwable) {
+            log("onVideoControlOriginError 未命中 -> $t")
         }
 
         // ===== 诊断日志（排查新链接"播放失败(10)"，纯观察不改行为，定位后可删） =====
@@ -238,13 +282,14 @@ class MainHook : IXposedHookLoadPackage {
                 "com.pikcloud.downloadlib.export.download.player.controller.XPanVodController",
                 lpparam.classLoader)
             XposedBridge.hookAllMethods(cls, "checkStartChangeContentLink", object : XC_MethodHook() {
-                                override fun beforeHookedMethod(param: MethodHookParam) {
+                                                override fun beforeHookedMethod(param: MethodHookParam) {
                     val changed = XposedHelpers.getObjectField(param.thisObject, "mHasChangeOrigin")
                     val retry = XposedHelpers.getObjectField(param.thisObject, "errorVideoRetryCount")
                     // 方案 A：每次换链前重置计数——避免累计 10 次后走 startSpeedDetect 放弃换链
                     XposedHelpers.setIntField(param.thisObject, "errorVideoRetryCount", 0)
+                    changeLinkCount++
                     log("DIAG change-link: userOpen=${param.args[0]} " +
-                        "changed=$changed retry=$retry -> reset0")
+                        "changed=$changed retry=$retry count=$changeLinkCount")
                 }
             })
             log("DIAG checkStartChangeContentLink hooked")
