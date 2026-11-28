@@ -133,16 +133,21 @@ class MainHook : IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(cls, "onVideoControlOriginError", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val errorId = param.args[0] as? Int ?: return
-                    // 吞掉错误并触发正常完成流程（UI 收到 completion → 显示播放完成态）
+                                        // 吞掉错误并触发正常完成流程（UI 收到 completion → 显示播放完成态）
                     fun swallow(reason: String) {
                         log("DIAG origin-error swallow: $reason")
                         param.result = null
                         try {
                             val xpan = XposedHelpers.getObjectField(param.thisObject, "this$0")
-                            val vod = XposedHelpers.callMethod(xpan, "getVodPlayerController")
-                            if (vod != null) {
-                                XposedHelpers.callMethod(vod, "onPlayerCompletion", "", false)
-                                log("DIAG origin-error swallow: completion triggered")
+                            val player = XposedHelpers.callMethod(xpan, "getMediaPlayer")
+                            if (player != null) {
+                                // forceComplete(true)：setState(7) + 触发 onCompletion("0x1")
+                                // → $19.onCompletion → onPlayerCompletion → UI 完成态
+                                // （getVodPlayerController 依赖 Manager，错误时机返回 null，不用）
+                                XposedHelpers.callMethod(player, "forceComplete", true)
+                                log("DIAG origin-error swallow: forceComplete triggered")
+                            } else {
+                                log("DIAG origin-error swallow: player null")
                             }
                         } catch (t: Throwable) {
                             log("DIAG origin-error swallow completion err: $t")
@@ -157,7 +162,7 @@ class MainHook : IXposedHookLoadPackage {
                         val xpan = XposedHelpers.getObjectField(param.thisObject, "this$0")
                         val player = XposedHelpers.callMethod(xpan, "getMediaPlayer")
                         if (player != null) {
-                            val pos = (XposedHelpers.callMethod(player, "getCurrentPosition") as? Int) ?: -1
+                                                        val pos = (XposedHelpers.callMethod(player, "getPosition") as? Int) ?: -1
                             val dur = (XposedHelpers.callMethod(player, "getDuration") as? Int) ?: -1
                             log("DIAG origin-error: id=$errorId pos=$pos dur=$dur")
                             if (dur > 0 && pos >= dur * 95 / 100) {
