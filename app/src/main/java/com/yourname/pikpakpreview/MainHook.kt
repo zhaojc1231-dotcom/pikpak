@@ -231,10 +231,14 @@ class MainHook : IXposedHookLoadPackage {
                             try { XposedHelpers.callMethod(it, "getShareId") as? String }
                             catch (t: Throwable) { "err" }
                         }
-                        log("DIAG entry: usage=${param.args[0]} fid=${param.args[1]} " +
+                                                log("DIAG entry: usage=${param.args[0]} fid=${param.args[1]} " +
                             "xFile=${xFile != null} gft=$gft shareId=$shareId")
+                        // 补打后两个参数（adTryToken/回调等请求侧关键信息）
+                        log("DIAG entry-args: a4=${param.args[4]} (${param.args[4]?.javaClass?.simpleName}) " +
+                            "a5=${param.args[5]?.javaClass?.simpleName}")
                     } else {
-                        log("DIAG entry: overload args=${param.args.size}")
+                        log("DIAG entry: overload args=${param.args.size} " +
+                            "types=${param.args.joinToString { it?.javaClass?.simpleName ?: "null" }}")
                     }
                 }
             })
@@ -400,14 +404,15 @@ class MainHook : IXposedHookLoadPackage {
             val playSeconds = XposedHelpers.getObjectField(xFile, "playSeconds")
             val size = XposedHelpers.getObjectField(xFile, "size")
             log("DIAG $tag: range=$range seconds=$seconds playSeconds=$playSeconds size=$size")
-            val media = XposedHelpers.getObjectField(xFile, "defaultMedia")
+                        val media = XposedHelpers.getObjectField(xFile, "defaultMedia")
             if (media != null) {
                 val link = XposedHelpers.getObjectField(media, "contentLink") as? String
-                val token = XposedHelpers.getObjectField(media, "contentLinkToken")
+                // link 单独完整打印——URL 参数是试看标志的突破口，不能被 token 挤掉
+                log("DIAG $tag-link: $link")
+                val token = XposedHelpers.getObjectField(media, "contentLinkToken") as? String
                 val expire = XposedHelpers.getObjectField(media, "expire")
                 val vip = XposedHelpers.getObjectField(media, "vipLimit")
-                log("DIAG $tag-media: vipLimit=$vip expire=$expire token=$token " +
-                    "link=${link?.take(200)}")
+                log("DIAG $tag-media: vipLimit=$vip expire=$expire token=${token?.take(60)}...")
             }
         } catch (t: Throwable) {
             log("DIAG $tag err: $t")
