@@ -92,22 +92,29 @@ class MainHook : IXposedHookLoadPackage {
             if (v > 0) param.result = UNLOCK_RANGE
         }
 
-        // ===== 方案 A：数据耗尽自动换链续播 =====
-        // 实测：预览数据约 120 秒耗尽 → 内核 onError(码10) →
-        // onError 用 PlayerConfig.u()（唯一调用方）判断"可换链错误码"，
-        // 10 不在列表 → 报错弹窗；塞进列表 → 自动走官方换链续数据。
-        hookMethod(lpparam,
-            "com.pikcloud.globalconfigure.data.PlayerConfig", "u") { param ->
-            val arr = param.result as? org.json.JSONArray
-            if (arr == null) {
-                param.result = org.json.JSONArray().put("10")
-            } else {
-                var has = false
-                for (i in 0 until arr.length()) {
-                    if (arr.optString(i) == "10") { has = true; break }
-                }
-                if (!has) arr.put("10")
-            }
+                // ===== 方案 A：错误自动换链续播（修正：正确入口是 needChangePlayUrl） =====
+        // 实测报错链路：内核 → $2.onVideoControlOriginError(errorId) →
+        // needChangePlayUrl(errorId) 换链白名单判断 →
+        //   true  → checkStartChangeContentLink 换链后直接 return（不报错）
+        //   false → showPlayError 报错弹窗（错误码 10 不在白名单，现场走的这条）。
+        // hook 恒返回 true：片尾数据边界错误自动转官方换链续数据，配合换链前
+        // 重置 errorVideoRetryCount（见诊断6）实现循环续链。
+        try {
+            XposedHelpers.findAndHookMethod(
+                "com.pikcloud.downloadlib.export.download.player.controller.XPanVodController",
+                lpparam.classLoader, "needChangePlayUrl", Int::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val origin = param.result as? Boolean ?: return
+                        if (!origin) {
+                            param.result = true
+                            log("DIAG needChange: errorId=${param.args[0]} false->true")
+                        }
+                    }
+                })
+            log("needChangePlayUrl hooked")
+        } catch (t: Throwable) {
+            log("needChangePlayUrl 未命中 -> $t")
         }
 
         // ===== 诊断日志（排查新链接"播放失败(10)"，纯观察不改行为，定位后可删） =====
