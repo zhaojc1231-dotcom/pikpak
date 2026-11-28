@@ -1,5 +1,7 @@
 package com.yourname.pikpakpreview
 
+import android.os.Handler
+import android.os.Looper
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -61,6 +63,91 @@ class MainHook : IXposedHookLoadPackage {
          * 新播放请求（诊断1 entry）时复位，防止残留误拦。
          */
         @Volatile private var swallowCompletion = false
+
+        /** 卡住检测：最后一次取到的 XPan 控制器，watchdog 靠它取播放器位置 */
+        @Volatile private var lastXpan: Any? = null
+        @Volatile private var lastPos = -1
+        @Volatile private var lastPosTime = 0L
+        /** 同一卡住位置上已强制换链的次数，位置前进后清零 */
+        @Volatile private var stallLinkCount = 0
+        @Volatile private var watchdogStarted = false
+    }
+
+    /**
+     * 根因：三分之二处卡加载、零网速时，现有的恢复全是被动的——
+     * 只有内核报 onVideoControlOriginError / needChangePlayUrl 时才换链。
+     * 预览数据在服务端就截断时，播放器不会报错，只会一直 buffering 等
+     * 永远不会来的数据，所以换链永远不触发。
+     * 修复：watchdog 每 3 秒看一次位置，同一位置 10 秒不动、且不在片尾
+     * （<95%），就主动重置换链标志并强制换链；3 次还不动就回退 5 秒重播。
+     */
+    private fun startWatchdog() {
+        if (watchdogStarted) return
+        watchdogStarted = true
+        val handler = Handler(Looper.getMainLooper())
+        val task = object : Runnable {
+            override fun run() {
+                try { checkStall() } catch (t: Throwable) {
+                    log("DIAG watchdog err: $t")
+                } finally {
+                    handler.postDelayed(this, 3000L)
+                }
+            }
+        }
+        handler.postDelayed(task, 3000L)
+        log("DIAG watchdog started")
+    }
+
+    private fun checkStall() {
+        val xpan = lastXpan ?: return
+        val player = try {
+            XposedHelpers.callMethod(xpan, "getMediaPlayer")
+        } catch (t: Throwable) { null } ?: return
+        val pos = try {
+            XposedHelpers.callMethod(player, "getPosition") as? Int
+        } catch (t: Throwable) { null } ?: return
+        val dur = try {
+            XposedHelpers.callMethod(player, "getDuration") as? Int
+        } catch (t: Throwable) { null } ?: return
+        if (dur <= 0 || pos <= 0) return
+        val now = System.currentTimeMillis()
+        if (pos != lastPos) {
+            lastPos = pos
+            lastPosTime = now
+            stallLinkCount = 0
+            return
+        }
+        // 同一位置停留未满 10 秒，或已到片尾（>=95%，走原有吞错逻辑），不管
+        if (now - lastPosTime < 10000L) return
+        if (pos >= dur * 95 / 100) return
+        log("DIAG stall: pos=$pos dur=$dur stuck=${now - lastPosTime}ms stallLinks=$stallLinkCount")
+        if (stallLinkCount >= 3) {
+            // 换链 3 次还卡：最后兜底，回退 5 秒重播，避免无限换链
+            try {
+                XposedHelpers.callMethod(player, "seekTo", (pos - 5000).coerceAtLeast(0))
+                log("DIAG stall: seek back 5s")
+            } catch (t: Throwable) {
+                log("DIAG stall seek err: $t")
+            }
+            lastPosTime = now
+            return
+        }
+        stallLinkCount++
+        try {
+            XposedHelpers.setIntField(xpan, "errorVideoRetryCount", 0)
+            // 关键：mHasChangeOrigin 是一次性的，不清零第二次换链会被拒
+            XposedHelpers.setBooleanField(xpan, "mHasChangeOrigin", false)
+        } catch (t: Throwable) {
+            log("DIAG stall reset err: $t")
+        }
+        try {
+            XposedHelpers.callMethod(xpan, "checkStartChangeContentLink", true)
+            changeLinkCount++
+            log("DIAG stall: force change-link #$stallLinkCount")
+        } catch (t: Throwable) {
+            log("DIAG stall change-link err: $t")
+        }
+        lastPosTime = now
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -128,6 +215,24 @@ class MainHook : IXposedHookLoadPackage {
             log("needChangePlayUrl 未命中 -> $t")
         }
 
+        // ===== 卡住检测的控制器来源：getMediaPlayer 在正常播放中也会被频繁调用 =====
+        // 只靠报错入口记控制器不够——三分之二处是“只 buffering、不报错”，
+        // 报错入口根本不触发，watchdog 就永远拿不到控制器。所以在这里记。
+        try {
+            XposedHelpers.findAndHookMethod(
+                "com.pikcloud.downloadlib.export.download.player.controller.XPanVodController",
+                lpparam.classLoader, "getMediaPlayer",
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        lastXpan = param.thisObject
+                        startWatchdog()
+                    }
+                })
+            log("getMediaPlayer hooked")
+        } catch (t: Throwable) {
+            log("getMediaPlayer 未命中 -> $t")
+        }
+
                 // ===== 方案 C：片尾报错吞掉（播完的误报）+ 换链循环兜底 =====
         // 实测：报错时间≈视频时长——播到片尾内核报 errorId=10；换链重开仍从
         // 片尾继续 → 立即又错 → 死循环（卡加载零网速）。在错误处理入口拦截：
@@ -140,6 +245,12 @@ class MainHook : IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(cls, "onVideoControlOriginError", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val errorId = param.args[0] as? Int ?: return
+                    // 卡住检测需要控制器引用：哪怕这次没换链，也要记下来启动 watchdog，
+                    // 否则“只 buffering、不报错”的卡住永远没人管
+                    try {
+                        lastXpan = XposedHelpers.getObjectField(param.thisObject, "this$0")
+                        startWatchdog()
+                    } catch (t: Throwable) { /* 记不住就跳过，不影响原流程 */ }
                                         // 吞掉错误并触发正常完成流程（UI 收到 completion → 显示播放完成态）
                     fun swallow(reason: String) {
                         log("DIAG origin-error swallow: $reason")
@@ -220,6 +331,12 @@ class MainHook : IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(cls, "getFileInfoForPlayer", object : XC_MethodHook() {
                                 override fun beforeHookedMethod(param: MethodHookParam) {
                     swallowCompletion = false  // 新播放开始，复位吞错完成标志防残留误拦
+                    // 修复：换链计数之前从不清零，播了几个视频后累计>=3，
+                    // 后面的视频一报错就被直接吞掉/结束；新播放必须清零
+                    changeLinkCount = 0
+                    stallLinkCount = 0
+                    lastPos = -1
+                    lastPosTime = 0L
                     if (param.args.size == 6 && param.args[0] is String) {
                         val xFile = param.args[2]
                         val xShare = param.args[3]
@@ -343,6 +460,12 @@ class MainHook : IXposedHookLoadPackage {
                     val retry = XposedHelpers.getObjectField(param.thisObject, "errorVideoRetryCount")
                     // 方案 A：每次换链前重置计数——避免累计 10 次后走 startSpeedDetect 放弃换链
                     XposedHelpers.setIntField(param.thisObject, "errorVideoRetryCount", 0)
+                    // 修复：mHasChangeOrigin 是一次性标志，不清零第二次换链会被拒，
+                    // 这就是第一次换链后、再卡住就再也换不了链的原因之一
+                    try { XposedHelpers.setBooleanField(param.thisObject, "mHasChangeOrigin", false) }
+                    catch (t: Throwable) { log("DIAG change-link reset changed-flag err: $t") }
+                    lastXpan = param.thisObject
+                    startWatchdog()
                     changeLinkCount++
                     log("DIAG change-link: userOpen=${param.args[0]} " +
                         "changed=$changed retry=$retry count=$changeLinkCount")
