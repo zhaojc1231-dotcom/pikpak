@@ -18,14 +18,17 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
  *
  * 限制链路 B —— 数据源/控制器层（竖线 + 超时暂停，实测主路径）：
  *   VideoFragment.x2() 把限制写入播放数据源：
- *     setAllowPlaySecond(getAnonymousPlaySeconds())   // 300 秒
- *     setAllowPlayRange(getAnonymousPlayRange())      // 0.083 比例
+ *     setAllowPlaySecond(getAnonymousPlaySeconds())   // 试看 300 秒
+ *     setAllowPlayRange(getAnonymousPlayRange())      // 试看 0.083 比例
  *   VodPlayerController 读 getAllowPlaySecond()/getAllowPlayRange()
  *   做进度条竖线定位与超限暂停判断（VodPlayerController.smali 1562-1634/8651 行）。
  *
- * 首版只 hook 了链路 A（E1 + getAnonymousPlaySeconds），实测不生效——
- * 因为竖线/暂停走链路 B，且 allowPlayRange 未被覆盖。
- * 本版在读取端（XLPlayerDataSource getter）直接返回无限制值，两链路同时失效。
+ * 关键语义（条件覆盖的依据）：
+ *   - XLPlayerDataSource 默认值 allowPlaySecond=-1 / allowPlayRange=-1.0 表示"无限制"；
+ *   - 非试看视频 E1 返回 0、anonymousPlaySeconds=0 表示"不处于试看"。
+ *   若无条件覆盖，正常视频会被误判进试看分支导致播放报错——
+ *   因此所有 hook 仅在原值 > 0（确实存在试看限制）时才放大取值，
+ *   原值 <= 0（无限制哨兵）一律原样保留。
  *
  * 风险提示：若服务端只下发前 300 秒的视频数据流，
  * hook 后进度条可拖过、提示消失，但播到该处仍会卡住——
@@ -34,39 +37,51 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 class MainHook : IXposedHookLoadPackage {
 
     private companion object {
-        /** 试看秒数兜底值：86400 秒（1 天） */
+        /** 试看秒数解锁值：86400 秒（1 天），仅在原值 > 0 时替换 */
         const val UNLOCK_SECONDS = 86400L
-        /** 试看比例兜底值：1.0 = 100% 可播 */
+        /** 试看比例解锁值：1.0 = 100% 可播，仅在原值 > 0 时替换 */
         const val UNLOCK_RANGE = 1.0
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.pikcloud.pikpak") return
 
-        // ===== 链路 A：UI 层（倒计时文案） =====
+        // ===== 链路 A：UI 层（倒计时文案）=====
+        // E1：原值 >0 = 处于试看（300）→ 放大；原值 <=0 = 非试看（0）→ 保持
         hookMethod(lpparam,
-            "com.pikcloud.vodplayer.vodmix.holder.VideoFragment", "E1",
-            after = { param -> if (param.result is Int) param.result = UNLOCK_SECONDS.toInt() })
+            "com.pikcloud.vodplayer.vodmix.holder.VideoFragment", "E1") { param ->
+            val v = param.result as? Int ?: return@hookMethod
+            if (v > 0) param.result = UNLOCK_SECONDS.toInt()
+        }
+
+        // ===== 链路 A/B 源头：XFile 试看字段 =====
+        hookMethod(lpparam,
+            "com.pikcloud.xpan.export.xpan.bean.XFile", "getAnonymousPlaySeconds") { param ->
+            val v = param.result as? Int ?: return@hookMethod
+            if (v > 0) param.result = UNLOCK_SECONDS.toInt()
+        }
 
         hookMethod(lpparam,
-            "com.pikcloud.xpan.export.xpan.bean.XFile", "getAnonymousPlaySeconds",
-            after = { param -> if (param.result is Int) param.result = UNLOCK_SECONDS.toInt() })
+            "com.pikcloud.xpan.export.xpan.bean.XFile", "getAnonymousPlayRange") { param ->
+            val v = param.result as? Double ?: return@hookMethod
+            if (v > 0) param.result = UNLOCK_RANGE
+        }
 
-        // ===== 链路 B 源头：x2 写入数据源前的比例值 =====
-        hookMethod(lpparam,
-            "com.pikcloud.xpan.export.xpan.bean.XFile", "getAnonymousPlayRange",
-            after = { param -> if (param.result is Double) param.result = UNLOCK_RANGE })
-
-        // ===== 链路 B 读取端：controller 取值处直接返回无限制值 =====
+        // ===== 链路 B 读取端：controller 取值处 =====
+        // 原值 >0 = 试看限制生效中 → 放大；原值 <=0（-1/0 哨兵）= 无限制 → 保持
         hookMethod(lpparam,
             "com.pikcloud.downloadlib.export.player.vodnew.player.datasource.XLPlayerDataSource",
-            "getAllowPlaySecond",
-            after = { param -> if (param.result is Long) param.result = UNLOCK_SECONDS })
+            "getAllowPlaySecond") { param ->
+            val v = param.result as? Long ?: return@hookMethod
+            if (v > 0) param.result = UNLOCK_SECONDS
+        }
 
         hookMethod(lpparam,
             "com.pikcloud.downloadlib.export.player.vodnew.player.datasource.XLPlayerDataSource",
-            "getAllowPlayRange",
-            after = { param -> if (param.result is Double) param.result = UNLOCK_RANGE })
+            "getAllowPlayRange") { param ->
+            val v = param.result as? Double ?: return@hookMethod
+            if (v > 0) param.result = UNLOCK_RANGE
+        }
     }
 
     private fun hookMethod(
