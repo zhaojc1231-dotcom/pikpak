@@ -30,9 +30,10 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
  *   因此所有 hook 仅在原值 > 0（确实存在试看限制）时才放大取值，
  *   原值 <= 0（无限制哨兵）一律原样保留。
  *
- * 风险提示：若服务端只下发前 300 秒的视频数据流，
- * hook 后进度条可拖过、提示消失，但播到该处仍会卡住——
- * 届时需抓包对比预览/完整播放 URL 差异再做第二阶段处理。
+  * 第二阶段（换链续播）：实测服务端预览数据流约 120 秒耗尽后内核报错码 10。
+ * onError 读 PlayerConfig.u()（唯一调用方）判断错误码是否可换链——
+ * hook 把 "10" 塞进列表 → 报错自动转官方换链（重新请求播放信息续一段数据），
+ * 并重置 errorVideoRetryCount 避免累计 10 次后放弃换链，实现循环续播。
  */
 class MainHook : IXposedHookLoadPackage {
 
@@ -84,11 +85,29 @@ class MainHook : IXposedHookLoadPackage {
             if (v > 0) param.result = UNLOCK_SECONDS
         }
 
-        hookMethod(lpparam,
+                hookMethod(lpparam,
             "com.pikcloud.downloadlib.export.player.vodnew.player.datasource.XLPlayerDataSource",
             "getAllowPlayRange") { param ->
             val v = param.result as? Double ?: return@hookMethod
             if (v > 0) param.result = UNLOCK_RANGE
+        }
+
+        // ===== 方案 A：数据耗尽自动换链续播 =====
+        // 实测：预览数据约 120 秒耗尽 → 内核 onError(码10) →
+        // onError 用 PlayerConfig.u()（唯一调用方）判断"可换链错误码"，
+        // 10 不在列表 → 报错弹窗；塞进列表 → 自动走官方换链续数据。
+        hookMethod(lpparam,
+            "com.pikcloud.globalconfigure.data.PlayerConfig", "u") { param ->
+            val arr = param.result as? org.json.JSONArray
+            if (arr == null) {
+                param.result = org.json.JSONArray().put("10")
+            } else {
+                var has = false
+                for (i in 0 until arr.length()) {
+                    if (arr.optString(i) == "10") { has = true; break }
+                }
+                if (!has) arr.put("10")
+            }
         }
 
         // ===== 诊断日志（排查新链接"播放失败(10)"，纯观察不改行为，定位后可删） =====
@@ -212,11 +231,13 @@ class MainHook : IXposedHookLoadPackage {
                 "com.pikcloud.downloadlib.export.download.player.controller.XPanVodController",
                 lpparam.classLoader)
             XposedBridge.hookAllMethods(cls, "checkStartChangeContentLink", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
+                                override fun beforeHookedMethod(param: MethodHookParam) {
                     val changed = XposedHelpers.getObjectField(param.thisObject, "mHasChangeOrigin")
                     val retry = XposedHelpers.getObjectField(param.thisObject, "errorVideoRetryCount")
+                    // 方案 A：每次换链前重置计数——避免累计 10 次后走 startSpeedDetect 放弃换链
+                    XposedHelpers.setIntField(param.thisObject, "errorVideoRetryCount", 0)
                     log("DIAG change-link: userOpen=${param.args[0]} " +
-                        "changed=$changed retry=$retry")
+                        "changed=$changed retry=$retry -> reset0")
                 }
             })
             log("DIAG checkStartChangeContentLink hooked")
