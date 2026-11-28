@@ -265,10 +265,12 @@ class MainHook : IXposedHookLoadPackage {
             val cls = XposedHelpers.findClass(
                 "com.pikcloud.vodplayer.vodmix.holder.VideoFragment\$25\$1", lpparam.classLoader)
             XposedBridge.hookAllMethods(cls, "onXPanOpDone", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
+                                override fun beforeHookedMethod(param: MethodHookParam) {
                     if (param.args.size >= 5) {
                         log("DIAG done: op=${param.args[0]} ret=${param.args[2]} " +
                             "msg=${param.args[3]} key=${param.args[4]}")
+                        // 补打服务端 XFile 限制字段——2/3 数据边界的控制信息
+                        if (param.args.size >= 6) dumpXFileDiag("done-xfile", param.args[5])
                     }
                 }
             })
@@ -342,9 +344,30 @@ class MainHook : IXposedHookLoadPackage {
                         "changed=$changed retry=$retry count=$changeLinkCount")
                 }
             })
-            log("DIAG checkStartChangeContentLink hooked")
+                        log("DIAG checkStartChangeContentLink hooked")
         } catch (t: Throwable) {
             log("DIAG change-link 未命中 -> $t")
+        }
+
+        // 诊断7：换链回调——换链后的 XFile（contentLink 是否变化、限制字段是否变化）
+        try {
+            val cls = XposedHelpers.findClass(
+                "com.pikcloud.downloadlib.export.download.player.controller.XPanVodController\$6",
+                lpparam.classLoader)
+            XposedBridge.hookAllMethods(cls, "onXPanOpDone", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (param.args.size >= 6) {
+                        log("DIAG changelink-done: op=${param.args[0]} ret=${param.args[2]} " +
+                            "msg=${param.args[3]}")
+                        dumpXFileDiag("changelink-xfile", param.args[5])
+                    } else {
+                        log("DIAG changelink-done: args=${param.args.size}")
+                    }
+                }
+            })
+            log("DIAG XPanVodController\$6 hooked")
+        } catch (t: Throwable) {
+            log("DIAG XPanVodController\$6 未命中 -> $t")
         }
     }
 
@@ -366,5 +389,28 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun log(msg: String) = XposedBridge.log("[PikPakUnlock] $msg")
+        private fun log(msg: String) = XposedBridge.log("[PikPakUnlock] $msg")
+
+    /** 诊断：打印服务端 XFile 的限制/URL 关键字段（数据边界控制信息） */
+    private fun dumpXFileDiag(tag: String, xFile: Any?) {
+        if (xFile == null) { log("DIAG $tag: xFile=null"); return }
+        try {
+            val range = XposedHelpers.getObjectField(xFile, "anonymousPlayRange")
+            val seconds = XposedHelpers.getObjectField(xFile, "anonymousPlaySeconds")
+            val playSeconds = XposedHelpers.getObjectField(xFile, "playSeconds")
+            val size = XposedHelpers.getObjectField(xFile, "size")
+            log("DIAG $tag: range=$range seconds=$seconds playSeconds=$playSeconds size=$size")
+            val media = XposedHelpers.getObjectField(xFile, "defaultMedia")
+            if (media != null) {
+                val link = XposedHelpers.getObjectField(media, "contentLink") as? String
+                val token = XposedHelpers.getObjectField(media, "contentLinkToken")
+                val expire = XposedHelpers.getObjectField(media, "expire")
+                val vip = XposedHelpers.getObjectField(media, "vipLimit")
+                log("DIAG $tag-media: vipLimit=$vip expire=$expire token=$token " +
+                    "link=${link?.take(200)}")
+            }
+        } catch (t: Throwable) {
+            log("DIAG $tag err: $t")
+        }
+    }
 }
